@@ -348,6 +348,35 @@ export async function autoCompactIfNeeded(
     return { wasCompacted: false }
   }
 
+  // Emergency prune: if messages exceed absolute limits, force-prune
+  // regardless of circuit breaker state. This prevents OOM when compaction
+  // is disabled or the circuit breaker has tripped.
+  const EMERGENCY_MESSAGE_CAP = parseInt(
+    process.env.OPENCLAUDE_EMERGENCY_MESSAGE_CAP ?? '800',
+    10,
+  )
+  if (messages.length > EMERGENCY_MESSAGE_CAP) {
+    logForDebugging(
+      `autocompact: emergency prune — ${messages.length} messages exceeds cap of ${EMERGENCY_MESSAGE_CAP}`,
+      { level: 'warn' },
+    )
+    const systemMessages = messages.filter(m => m.message?.role === 'system')
+    const nonSystemMessages = messages.filter(m => m.message?.role !== 'system')
+
+    // Keep system messages + last 30 non-system messages
+    const EMERGENCY_RECENT_KEEP = 30
+    const recentKept = nonSystemMessages.slice(-EMERGENCY_RECENT_KEEP)
+    const pruned = [...systemMessages, ...recentKept]
+
+    if (pruned.length < messages.length) {
+      messages.length = 0
+      messages.push(...pruned)
+      logForDebugging(
+        `autocompact: emergency pruned to ${pruned.length} messages`,
+      )
+    }
+  }
+
   const model = toolUseContext.options.mainLoopModel
   const shouldCompact = await shouldAutoCompact(
     messages,
@@ -377,6 +406,65 @@ export async function autoCompactIfNeeded(
   })
 
   if (breakerState.action === 'skip') {
+    // Circuit breaker is active — compaction is cooling down. But messages
+    // keep growing and can cause OOM before the cooldown expires. Fallback:
+    // aggressively prune old messages to stay under the hard memory cap.
+    const HARD_MESSAGE_CAP = parseInt(
+      process.env.OPENCLAUDE_HARD_MESSAGE_CAP ?? '500',
+      10,
+    )
+    const HARD_TOKEN_CAP = parseInt(
+      process.env.OPENCLAUDE_HARD_TOKEN_CAP ?? '150000',
+      10,
+    )
+    const currentTokens = tokenCountWithEstimation(messages)
+    const shouldForcePrune =
+      messages.length > HARD_MESSAGE_CAP || currentTokens > HARD_TOKEN_CAP
+
+    if (shouldForcePrune) {
+      logForDebugging(
+        `autocompact: circuit breaker active but force-pruning — messages=${messages.length} tokens=${currentTokens} cap=${HARD_TOKEN_CAP}`,
+        { level: 'warn' },
+      )
+
+      const systemMessages = messages.filter(m => m.message?.role === 'system')
+      const nonSystemMessages = messages.filter(
+        m => m.message?.role !== 'system',
+      )
+
+      // Keep system messages + last 20 turns + any tool errors
+      const RECENT_TURNS_TO_KEEP = 20
+      const recentMessages = nonSystemMessages.slice(-RECENT_TURNS_TO_KEEP)
+      const olderMessages = nonSystemMessages.slice(
+        0,
+        -RECENT_TURNS_TO_KEEP,
+      )
+
+      // From older messages, keep only error/tool-failure messages
+      // (these are important for debugging) and prune the rest
+      const keptFromOlder = olderMessages.filter(
+        m =>
+          m.type === 'tool_result' &&
+          (m as any).isError === true,
+      )
+
+      const prunedMessages = [
+        ...systemMessages,
+        ...keptFromOlder,
+        ...recentMessages,
+      ]
+
+      if (prunedMessages.length < messages.length) {
+        // Mutate the array in-place since the caller passes messages by reference
+        const prevLen = messages.length
+        messages.length = 0
+        messages.push(...prunedMessages)
+        logForDebugging(
+          `autocompact: force-pruned ${prevLen} -> ${messages.length} messages (circuit breaker fallback)`,
+        )
+      }
+    }
+
     return {
       wasCompacted: false,
       consecutiveFailures: breakerState.consecutiveFailures,
